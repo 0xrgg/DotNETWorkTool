@@ -1,47 +1,48 @@
 ﻿using DotNETworkTool.Common.Util;
-using System.Reflection;
 
 namespace DotNETworkTool.Common.Config
 {
     public class ToolConfig
     {
+        public static readonly string BaseDirectory = AppContext.BaseDirectory;
+        public static readonly string ConfigPath = Path.Combine(BaseDirectory, "Common", "Config", "config.ini");
 
-        public static string Height = Console.WindowHeight.ToString();
-        public static string Width = Console.WindowWidth.ToString();
-
-        public static string ConfigPath = $"{Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location)}/Common/Config/config.ini";
-        public static string BaseDirectory = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-        public static string CredentialsPath = $"{Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location)}/Common/Resources/CredentialsList.txt";
         public static bool CUSTOM_PORT_SCAN { get; set; }
         public static bool CUSTOM_IP_SCAN { get; set; }
-        public static bool CUSTOM_CREDENTIALS { get; set; }
-        public static string LOG_FILE_PATH { get; set; }
-        public static string MAC_LIST_PATH { get; set; }
-        public static string PORT_LIST_PATH { get; set; }
-        public static string CUSTOM_CREDENTIALS_PATH { get; set; }
-        public static string CREDENTIALS_FILE_PATH { get; set; }
-        public static IEnumerable<int> CUSTOM_PORTS { get; set; }
-        public static IEnumerable<string> MAC_LIST { get; set; }
-        public static IEnumerable<string> CUSTOM_IP_ADDRESSES { get; set; }
+        public static string? LOG_FILE_PATH { get; set; }
+        public static string MAC_LIST_PATH { get; set; } = string.Empty;
+        public static string PORT_LIST_PATH { get; set; } = string.Empty;
+        public static IEnumerable<int> CUSTOM_PORTS { get; set; } = Enumerable.Empty<int>();
+        public static IEnumerable<string> CUSTOM_IP_ADDRESSES { get; set; } = Enumerable.Empty<string>();
 
-        public static List<ConfigSetting> ConfigSettings { get; set; }
+        /// <summary>OUI ("00-00-00", upper case) to vendor name.</summary>
+        public static IReadOnlyDictionary<string, string> MAC_VENDORS { get; private set; } = new Dictionary<string, string>();
+
+        public static List<ConfigSetting> ConfigSettings { get; set; } = new();
         public static bool WIN_HOST_OS { get; set; }
 
-        public static void BuildConfig()
+        public static void BuildConfig(IConsoleOutput output)
         {
-            WIN_HOST_OS = GetOS();
+            WIN_HOST_OS = OperatingSystem.IsWindows();
 
             if (WIN_HOST_OS)
             {
-                // Windows only
-                Console.SetWindowSize(120, 30);
+                try
+                {
+                    Console.SetWindowSize(120, 30);
+                }
+                catch (Exception ex) when (ex is IOException or ArgumentOutOfRangeException or PlatformNotSupportedException)
+                {
+                    // Redirected output or a screen too small for 120x30 - carry on with the current size.
+                    output.Debug($"Could not resize console window: {ex.Message}");
+                }
             }
 
             ConfigSettings = new List<ConfigSetting>();
 
-            CommonConsole.Write("Loading config...", ConsoleColor.Yellow);
+            output.Info($"Loading config from {ConfigPath}");
 
-            LoadConfigFile();
+            LoadConfigFile(output);
             var CPS = RetrieveValue(ConfigSettings, "CUSTOM_PORT_SCAN");
             var CIS = RetrieveValue(ConfigSettings, "CUSTOM_IP_SCAN");
             var LFP = RetrieveValue(ConfigSettings, "LOG_FILE_PATH");
@@ -53,45 +54,51 @@ namespace DotNETworkTool.Common.Config
             CUSTOM_PORT_SCAN = ConfigConverter.ConvertConfigToBool(CPS);
             CUSTOM_IP_SCAN = ConfigConverter.ConvertConfigToBool(CIS);
             LOG_FILE_PATH = LFP.PropertyValue;
-            MAC_LIST_PATH = !String.IsNullOrEmpty(MLP.PropertyValue) ? MLP.PropertyValue : $"{Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location)}/Common/Resources/MacList.txt";
-            PORT_LIST_PATH = !String.IsNullOrEmpty(PLP.PropertyValue) ? PLP.PropertyValue : $"{Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location)}/Common/Resources/PortList.txt";
+            MAC_LIST_PATH = !String.IsNullOrWhiteSpace(MLP.PropertyValue) ? MLP.PropertyValue.Trim() : Path.Combine(BaseDirectory, "Common", "Resources", "MacList.txt");
+            PORT_LIST_PATH = !String.IsNullOrWhiteSpace(PLP.PropertyValue) ? PLP.PropertyValue.Trim() : Path.Combine(BaseDirectory, "Common", "Resources", "PortList.txt");
             CUSTOM_PORTS = ConfigConverter.ConvertToIntArray(CP.PropertyValue);
             CUSTOM_IP_ADDRESSES = ConfigConverter.ConvertToStringArray(CIA);
 
-            LoadMACList();
+            LoadMACList(output);
 
             ConfigSettings.Clear();
         }
 
-        public static bool GetOS()
+        public static void LoadMACList(IConsoleOutput output)
         {
-            if (System.Runtime.InteropServices.RuntimeInformation.OSDescription.Contains("Windows"))
-                return true;
+            var vendors = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-            return false;
-        }
+            foreach (var line in CommonOperations.LoadListFromFile(MAC_LIST_PATH, output))
+            {
+                var parts = line.Split(CommonConsole.separator[0], 2);
+                if (parts.Length == 2)
+                    vendors.TryAdd(parts[0].Trim(), parts[1].Trim());
+            }
 
-        public static void LoadMACList()
-        {
-            MAC_LIST = CommonOperations.LoadListFromFile(ToolConfig.MAC_LIST_PATH);
+            MAC_VENDORS = vendors;
+            output.Debug($"Loaded {vendors.Count} MAC vendor prefixes from {MAC_LIST_PATH}");
         }
 
         public static ConfigSetting RetrieveValue(List<ConfigSetting> config, string propertyName)
         {
-            return config.Where(y => y.PropertyName == propertyName).First();
+            return config.FirstOrDefault(y => y.PropertyName == propertyName)
+                ?? throw new InvalidDataException($"Config setting '{propertyName}' is missing from {ConfigPath}");
         }
 
-        public static bool LoadConfigFile()
+        public static bool LoadConfigFile(IConsoleOutput output)
         {
             try
             {
-                CreateFileIfNotExists();
-                CommonOperations.LoadListFromFile(ToolConfig.ConfigPath).ForEach(x => ConfigSettings.Add(BuildSetting(x)));
+                CreateFileIfNotExists(output);
+                CommonOperations.LoadListFromFile(ConfigPath, output)
+                    .Where(line => !string.IsNullOrWhiteSpace(line))
+                    .ToList()
+                    .ForEach(x => ConfigSettings.Add(BuildSetting(x)));
                 return true;
             }
-            catch
+            catch (Exception ex)
             {
-                CommonConsole.Write("Error loading config file...", ConsoleColor.Red);
+                output.Error($"Error loading config file {ConfigPath}", ex);
                 Environment.Exit(-1);
                 return false;
             }
@@ -99,40 +106,31 @@ namespace DotNETworkTool.Common.Config
 
         public static ConfigSetting BuildSetting(string configString)
         {
-            var configPair = configString.Split('=');
+            var configPair = configString.Split('=', 2);
+
+            if (configPair.Length != 2)
+                throw new InvalidDataException($"Expected NAME=value but found '{configString}'");
 
             var configSetting = new ConfigSetting { PropertyName = configPair[0], PropertyValue = configPair[1] };
-            ConfigSettingValidator validator = new ConfigSettingValidator();
-
-            var result = validator.Validate(configSetting);
+            var result = new ConfigSettingValidator().Validate(configSetting);
 
             if (!result.IsValid)
             {
-                throw new Exception();
+                var errors = string.Join("; ", result.Errors.Select(e => e.ErrorMessage));
+                throw new InvalidDataException($"Invalid config line '{configString}': {errors}");
             }
 
             return configSetting;
         }
 
-        public static void CreateFileIfNotExists()
+        public static void CreateFileIfNotExists(IConsoleOutput output)
         {
-            var commonDir = $"{ToolConfig.BaseDirectory}/Common/";
-            var configDir = $"{commonDir}/Config/";
+            if (File.Exists(ConfigPath))
+                return;
 
-            if (!System.IO.Directory.Exists(commonDir))
-            {
-                System.IO.Directory.CreateDirectory(commonDir);
-
-                if (!System.IO.Directory.Exists(configDir))
-                    System.IO.Directory.CreateDirectory(configDir);
-            }
-
-            if (!File.Exists(ToolConfig.ConfigPath))
-            {
-                File.Create(ToolConfig.ConfigPath);
-                CommonOperations.WriteToFile(ToolConfig.ConfigPath, CreateConfigTemplate());
-            }
-
+            Directory.CreateDirectory(Path.GetDirectoryName(ConfigPath)!);
+            File.WriteAllText(ConfigPath, CreateConfigTemplate());
+            output.Warning($"No config found - created a template at {ConfigPath}");
         }
 
         public static string CreateConfigTemplate()

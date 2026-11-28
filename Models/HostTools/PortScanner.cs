@@ -1,106 +1,111 @@
 ﻿using DotNETworkTool.Common.Config;
 using DotNETworkTool.Common.NetworkModels;
 using DotNETworkTool.Common.Util;
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 
 namespace DotNETworkTool.Common.HostTools
 {
-    public class PortScanner : HostTool
+    public class PortScanner
     {
-        private List<PortInfo> openPorts;
-        private List<PortInfo> targetPorts;
+        private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(1);
+        private const int MaxConcurrentConnections = 100;
 
-        public readonly static string portInfoPath = ToolConfig.PORT_LIST_PATH;
+        private readonly IConsoleOutput _output;
 
-        public PortScanner()
+        public PortScanner(IConsoleOutput output)
         {
-            openPorts = new List<PortInfo>();
-            targetPorts = new List<PortInfo>();
+            _output = output;
         }
 
-        public IEnumerable<PortInfo> CheckHost(string ipAddress)
+        /// <summary>
+        /// Tries a TCP connect to every target port on the host and returns the open ones, sorted by port number.
+        /// Every call works on its own lists, so results never carry over between hosts.
+        /// </summary>
+        public IReadOnlyList<PortInfo> CheckHost(string ipAddress)
         {
-            if (ToolConfig.CUSTOM_PORT_SCAN)
+            var address = IPAddress.Parse(ipAddress);
+            var targetPorts = ToolConfig.CUSTOM_PORT_SCAN ? CreatePortList() : LoadPortList();
+
+            _output.Info($"Scanning {targetPorts.Count} ports on {ipAddress}");
+
+            var openPorts = new ConcurrentBag<PortInfo>();
+            var options = new ParallelOptions { MaxDegreeOfParallelism = MaxConcurrentConnections };
+
+            Parallel.ForEachAsync(targetPorts, options, async (port, ct) =>
             {
-                CreatePortList();
-            }
-            else
-            {
-                LoadPortList();
-            }
+                if (await IsPortOpenAsync(address, port, ct))
+                    openPorts.Add(port);
+            }).GetAwaiter().GetResult();
 
-            var threadList = new List<Thread>();
-
-            var length = targetPorts.Any(x => !x.Attempted);
-
-            for (int i = 0; i < targetPorts.Count(); i++)
-            {
-
-                threadList.Add(new Thread(() => ThreadedPortRequest(ipAddress, targetPorts[i])));
-                threadList[i].Start();
-                Thread.Sleep(50);
-            }
-
-            threadList.WaitAll();
-            threadList.Clear();
-
-            return openPorts;
-
+            return openPorts.OrderBy(p => p.PortNum).ToList();
         }
 
-        private void LoadPortList()
+        private async Task<bool> IsPortOpenAsync(IPAddress address, PortInfo port, CancellationToken ct)
         {
-            var ports = CommonOperations.LoadListFromFile(portInfoPath);
+            _output.Debug($"Trying {address}:{port.PortNum}");
 
-            foreach (var portInfo in ports)
+            using var client = new TcpClient();
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(ConnectTimeout);
+
+            try
             {
-                targetPorts.Add(new PortInfo
+                await client.ConnectAsync(address, port.PortNum, timeout.Token);
+                _output.Success(string.IsNullOrEmpty(port.PortName)
+                    ? $"{address}:{port.PortNum} open"
+                    : $"{address}:{port.PortNum} open ({port.PortName})");
+                return true;
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                _output.Debug($"{address}:{port.PortNum} closed (timeout)");
+            }
+            catch (SocketException ex)
+            {
+                // Refused / unreachable - the normal "closed" case.
+                _output.Debug($"{address}:{port.PortNum} closed ({ex.SocketErrorCode})");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _output.Warning($"{address}:{port.PortNum} could not be checked: {ex.Message}");
+            }
+
+            return false;
+        }
+
+        private List<PortInfo> LoadPortList()
+        {
+            // Read the path at call time - config is loaded after this class is constructed.
+            var ports = new List<PortInfo>();
+
+            foreach (var line in CommonOperations.LoadListFromFile(ToolConfig.PORT_LIST_PATH, _output))
+            {
+                if (string.IsNullOrWhiteSpace(line))
+                    continue;
+
+                var parts = line.Split(CommonConsole.separator[0], 2);
+
+                if (!int.TryParse(parts[0], out var portNum) || portNum is < 1 or > 65535)
                 {
-                    PortNum = int.Parse(portInfo.Split(CommonConsole.separator[0])[0]),
-                    PortName = portInfo.Split(CommonConsole.separator[0])[1]
-                });
-            }
-        }
-
-        private void CreatePortList()
-        {
-            if (ToolConfig.CUSTOM_PORT_SCAN && ToolConfig.CUSTOM_PORTS.Any())
-            {
-                foreach (var port in ToolConfig.CUSTOM_PORTS)
-                {
-                    targetPorts.Add(new PortInfo { PortNum = port });
+                    _output.Warning($"Skipping invalid line in {ToolConfig.PORT_LIST_PATH}: '{line}'");
+                    continue;
                 }
+
+                ports.Add(new PortInfo { PortNum = portNum, PortName = parts.Length > 1 ? parts[1].Trim() : string.Empty });
             }
+
+            // Guard against the same port being listed twice in a user-edited file.
+            return ports.DistinctBy(p => p.PortNum).ToList();
         }
 
-        private void ThreadedPortRequest(string ipAddress, PortInfo portInfo)
+        private static List<PortInfo> CreatePortList()
         {
-            portInfo.Attempted = true;
-
-            if (targetPorts.Any(x => !x.Attempted))
-            {
-                using TcpClient tcpClient = new TcpClient();
-                CommonConsole.Write($"Trying port {portInfo.PortNum}", ConsoleColor.Yellow);
-
-                try
-                {
-                    if (!tcpClient.ConnectAsync(IPAddress.Parse(ipAddress), portInfo.PortNum).Wait(1000))
-                    {
-                        CommonConsole.Write($"Port {portInfo.PortNum} closed", ConsoleColor.Red);
-                        return;
-                    }
-
-                    openPorts.Add(portInfo);
-
-                    CommonConsole.Write($"Port {portInfo.PortNum} open", ConsoleColor.Green);
-
-                }
-                catch (Exception)
-                {
-                    CommonConsole.Write($"The port maybe open but the produced socket lacks correct permissions", ConsoleColor.Yellow);
-                }
-            }
+            return ToolConfig.CUSTOM_PORTS
+                .Distinct()
+                .Select(port => new PortInfo { PortNum = port })
+                .ToList();
         }
     }
 }

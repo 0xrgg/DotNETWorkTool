@@ -1,47 +1,51 @@
 ﻿// Some code borrowed and refactored from giuliocomi @ github: https://github.com/giuliocomi/arp-scanner
 
 using ArpLookup;
+using DotNETworkTool.Common.Config;
 using DotNETworkTool.Common.NetworkModels;
 using DotNETworkTool.Common.Util;
 using System.Net;
-using System.Net.NetworkInformation;
-using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 
 namespace DotNETworkTool.Common.Netscan
 {
     public class ArpScan
     {
-        [DllImport("iphlpapi.dll", ExactSpelling = true)]
-        private static extern int SendARP(int DestIP, int SrcIP, byte[] pMacAddr, ref uint PhyAddrLen);
+        private readonly IConsoleOutput _output;
 
-        public static Host Scan(string ipAddress)
+        public ArpScan(IConsoleOutput output)
         {
-            int timeout = 2000;
-            Host host = new Host();
-            host = CheckStatus(ipAddress, timeout);
-
-            return host;
-
+            _output = output;
         }
 
-        private static Host LookupMAC(string ipString, Host result)
+        /// <summary>
+        /// Returns a populated Host if the address answers ARP, or an empty Host (MAC == null) otherwise.
+        /// </summary>
+        public async Task<Host> ScanAsync(IPAddress ipAddress)
         {
-            PhysicalAddress mac = Arp.Lookup(IPAddress.Parse(ipString));
-
-            if (mac is not null && mac.ToString() is not "000000000000")
+            try
             {
-                var paddedMAC = PadMACString(mac?.ToString());
+                var mac = await Arp.LookupAsync(ipAddress);
 
-                result = new Host()
+                if (mac is not null && mac.ToString() is not "000000000000")
                 {
-                    IP = ipString,
-                    MAC = paddedMAC,
-                    Vendor = GetDeviceInfoFromMac(paddedMAC)
-                };
+                    var paddedMAC = PadMACString(mac.ToString());
+
+                    return new Host()
+                    {
+                        IP = ipAddress.ToString(),
+                        MAC = paddedMAC,
+                        Vendor = GetDeviceInfoFromMac(paddedMAC)
+                    };
+                }
+            }
+            catch (Exception ex)
+            {
+                _output.Warning($"ARP lookup failed for {ipAddress}: {ex.Message}");
+                _output.Debug(ex.ToString());
             }
 
-            return result;
+            return new Host();
         }
 
         private static string PadMACString(string mac)
@@ -52,41 +56,7 @@ namespace DotNETworkTool.Common.Netscan
 
         private static string GetDeviceInfoFromMac(string mac)
         {
-            string pattern = mac.Substring(0, 8) + ".*";
-
-            try
-            {
-                foreach (var entry in Config.ToolConfig.MAC_LIST)
-                {
-                    Match found = Regex.Match(entry, pattern);
-                    if (found.Success)
-                    {
-                        return found.Value.Split(CommonConsole.separator[0])[1];
-                    }
-                }
-            }
-            catch (Exception e)
-            {
-                CommonConsole.Write(e.ToString(), ConsoleColor.Red);
-            }
-            return "Unknown";
+            return ToolConfig.MAC_VENDORS.TryGetValue(mac.Substring(0, 8), out var vendor) ? vendor : "Unknown";
         }
-
-        public static Host CheckStatus(string ipAddress, int timeout)
-        {
-            Host result = new Host();
-
-            try
-            {
-                result = LookupMAC(ipAddress, result);
-            }
-            catch (Exception e)
-            {
-                CommonConsole.Write(e.ToString(), ConsoleColor.Red);
-            }
-
-            return result;
-        }
-
     }
 }

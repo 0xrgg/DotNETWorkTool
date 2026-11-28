@@ -3,14 +3,14 @@
     public class Subnet
     {
         public int NetworkBits { get; set; }
-        public string SubnetMask { get; set; }
+        public string SubnetMask { get; set; } = string.Empty;
         public int NumberOfHosts { get; set; }
 
     }
 
-    public class SubnetsList
+    public static class SubnetsList
     {
-        private string[] SubnetMaskList = new string[] {
+        private static string[] SubnetMaskList = new string[] {
             "128.0.0.0",            //2,147,483,646
             "192.0.0.0",            //1,073,741,822
             "224.0.0.0",            //536,870,910
@@ -45,7 +45,7 @@
             "255.255.255.255"
         };
 
-        private int[] HostNumbers = new int[]
+        private static int[] HostNumbers = new int[]
         {
             2147483646,
             1073741822,
@@ -81,13 +81,16 @@
             0,
         };
 
-        public List<Subnet> Subnets = new List<Subnet>();
+        // Must stay below SubnetMaskList and HostNumbers: static fields initialise in declaration order.
+        public static readonly IReadOnlyList<Subnet> Subnets = BuildSubnets();
 
-        public SubnetsList()
+        private static List<Subnet> BuildSubnets()
         {
+            var subnets = new List<Subnet>();
+
             for (int i = 0; i < 32; i++)
             {
-                Subnets.Add(new Subnet()
+                subnets.Add(new Subnet()
                 {
                     NetworkBits = i + 1,
                     SubnetMask = SubnetMaskList[i],
@@ -95,9 +98,10 @@
                 });
             }
 
+            return subnets;
         }
 
-        public Subnet ReturnSubnetInfo(string subnetMask)
+        public static Subnet ReturnSubnetInfo(string subnetMask)
         {
             return Subnets.Where(x => x.SubnetMask == subnetMask).First();
         }

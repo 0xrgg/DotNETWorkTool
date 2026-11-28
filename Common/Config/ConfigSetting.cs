@@ -4,8 +4,8 @@ namespace DotNETworkTool.Common.Config
 {
     public class ConfigSetting
     {
-        public string PropertyName { get; set; }
-        public string PropertyValue { get; set; }
+        public string PropertyName { get; set; } = string.Empty;
+        public string PropertyValue { get; set; } = string.Empty;
     }
 
     public class ConfigSettingValidator : AbstractValidator<ConfigSetting>
@@ -13,7 +13,8 @@ namespace DotNETworkTool.Common.Config
         public ConfigSettingValidator()
         {
             RuleFor(x => x.PropertyName).Matches(@"^[a-zA-Z_]*$");
-            RuleFor(x => x.PropertyValue).Matches(@"^[a-zA-Z0-9_., ]*$");
+            // Allows path characters (: / \ -) so LOG_FILE_PATH, MAC_LIST_PATH and PORT_LIST_PATH can be set.
+            RuleFor(x => x.PropertyValue).Matches(@"^[a-zA-Z0-9_., :/\\-]*$");
         }
     }
 }

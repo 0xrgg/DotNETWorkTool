@@ -1,39 +1,18 @@
-﻿using System.Text;
-
-namespace DotNETworkTool.Common.Util
+﻿namespace DotNETworkTool.Common.Util
 {
     public static class CommonOperations
     {
-        public static byte[] ConvertStringToBytes(string str)
+        public static List<string> LoadListFromFile(string filename, IConsoleOutput output)
         {
-            return Encoding.ASCII.GetBytes(str);
-        }
-
-        public static void WriteToFile(string fileName, string value)
-        {
-            using FileStream fs = File.OpenWrite(fileName);
-            byte[] buffer;
-
-            buffer = CommonOperations.ConvertStringToBytes(value);
-            fs.Write(buffer, 0, buffer.Length);
-        }
-
-        public static List<string> LoadListFromFile(string filename)
-        {
-            List<string> list = new List<string>();
-
             try
             {
-                foreach (var line in File.ReadAllLines(filename))
-                    list.Add(line.Trim());
+                return File.ReadAllLines(filename).Select(line => line.Trim()).ToList();
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                CommonConsole.Write("Error reading file.", ConsoleColor.Red);
-
+                output.Error($"Could not read {filename}", ex);
                 return new List<string>();
             }
-            return list;
         }
     }
 }

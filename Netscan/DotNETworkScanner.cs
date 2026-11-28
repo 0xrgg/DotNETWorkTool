@@ -11,71 +11,53 @@ namespace DotNETworkTool.Netscan
     {
         private readonly NetworkScanner NetworkScanner;
         private readonly PortScanner PortScanner;
+        private readonly ScanReportWriter ReportWriter;
+        private readonly ConsoleTables Tables;
+        private readonly IConsoleOutput _output;
 
-        private IEnumerable<Host> Hosts;
+        private IReadOnlyList<Host> Hosts = Array.Empty<Host>();
+        private ScanResult Result = new();
 
         public const string FeatureSelection = "Select one of the following options...";
 
-        public DotNETworkScanner()
+        public DotNETworkScanner(NetworkScanner networkScanner, PortScanner portScanner, ScanReportWriter reportWriter, ConsoleTables tables, IConsoleOutput output)
         {
-            NetworkScanner = new NetworkScanner();
-            PortScanner = new PortScanner();
+            NetworkScanner = networkScanner;
+            PortScanner = portScanner;
+            ReportWriter = reportWriter;
+            Tables = tables;
+            _output = output;
         }
 
         public void StartApp()
         {
-            CommonConsole.CreateTableHeaders();
+            ToolConfig.BuildConfig(_output);
+            RunHostScan();
+            Result = ScanResult.FromHosts(Hosts);
 
-            var result = new ScanResult();
-
-            ToolConfig.BuildConfig();
-            var hostList = RunHostScan();
+            if (Hosts.Count == 0)
+            {
+                _output.Warning("No hosts found - nothing to port scan");
+                return;
+            }
 
             DisplayHostsAndLogPrompt();
+            RunPortScanMenu();
 
-            CommonConsole.Write("Perform full scan or simple scan? [F/S]", ConsoleColor.Yellow);
-            var response = Console.ReadKey(true);
-
-            if (response.Key == ConsoleKey.F)
-            {
-                foreach(var host in hostList)
-                {
-                    var openPorts = PortScanner.CheckHost(host.IP);
-
-                    CommonConsole.Write($"Found {openPorts.Count()} open ports for host {host.IP}", ConsoleColor.Green);
-
-                    result.HostScanResult.Add(new HostScanResult() { Host = host, PortInfo = openPorts });
-                }
-
-                CommonConsole.Write("Port scan complete... \r\n", ConsoleColor.Yellow);
-
-                foreach(var host in result.HostScanResult)
-                {
-                    if (host.PortInfo.Any())
-                    {
-                        CommonConsole.Write($"Ports open @ {host.Host.IP}", ConsoleColor.Yellow);
-                        Logger.DisplayPortList(host.PortInfo.ToList());
-                        CommonConsole.Write("\r\n", ConsoleColor.Yellow);
-                    }
-                }
-
-            } else
-            {
-                var portList = RunPortScan();
-            }
+            _output.Info("Exiting program...");
         }
 
         public IEnumerable<Host> RunHostScan()
         {
-            Hosts = Enumerable.Empty<Host>();
+            Hosts = Array.Empty<Host>();
 
         Input:
             var ifaces = NetworkScanner.FindInterfaces();
 
-            CommonConsole.Write(CommonConsole.spacer, ConsoleColor.Yellow);
-            CommonConsole.Write("Select an interface to scan on...", ConsoleColor.Yellow);
+            _output.WriteLine(CommonConsole.spacer, ConsoleColor.Yellow);
+            _output.Prompt("Select an interface to scan on...");
 
-            var input = Console.ReadLine();
+            var input = _output.ReadLine();
 
             // not ideal but prevents any other selections
             if (!ValidateInput(input, ifaces.Length) && !IsAPIPA(int.Parse(input), ifaces))
@@ -85,7 +67,7 @@ namespace DotNETworkTool.Netscan
             }
             else
             {
-                Hosts = NetworkScanner.StartScan(input);
+                Hosts = NetworkScanner.StartScan(input).ToList();
                 return Hosts;
             }
         }
@@ -105,39 +87,39 @@ namespace DotNETworkTool.Netscan
 
         private void DisplayHostsAndLogPrompt()
         {
-            var textArray = Logger.DisplayHostList(Hosts);
+            Tables.DisplayHostList(Hosts);
 
         LoggingPrompt:
-            CommonConsole.Write("Write to logfile? [Y/N]", ConsoleColor.Yellow);
-            var logging = Console.ReadKey(true);
+            _output.Prompt("Write to logfile? [Y/N]");
+            var logging = _output.ReadKey();
 
-            if (logging.Key == ConsoleKey.Y)
+            if (logging == ConsoleKey.Y)
             {
-                CommonConsole.Write("Writing to logfile...", ConsoleColor.Yellow);
-                Logger.LogToFile(textArray);
+                ReportWriter.Enabled = true;
+                ReportWriter.Save(Result);
                 Thread.Sleep(2000);
             }
-            else if (logging.Key == ConsoleKey.N)
+            else if (logging == ConsoleKey.N)
             {
-                CommonConsole.Write("Skipping log file", ConsoleColor.Yellow);
+                _output.Info("Skipping log file");
                 Thread.Sleep(2000);
             }
             else
             {
-                CommonConsole.Write(CommonConsole.InvalidSelection, ConsoleColor.Red);
+                _output.Warning(CommonConsole.InvalidSelection);
                 goto LoggingPrompt;
             }
 
-            Console.Clear();
-            CommonConsole.Write(CommonConsole.spacer, ConsoleColor.Yellow);
+            _output.Clear();
+            Tables.DisplayHostList(Hosts);
         }
 
         public void InvalidSelection()
         {
-            CommonConsole.Write("Invalid selection", ConsoleColor.Red);
+            _output.Warning(CommonConsole.InvalidSelection);
         }
 
-        public bool ValidateInput(string input, int interfaceCount)
+        public bool ValidateInput(string? input, int interfaceCount)
         {
             if (int.TryParse(input, out var parsedInput))
             {
@@ -152,87 +134,100 @@ namespace DotNETworkTool.Netscan
             }
         }
 
-        private IEnumerable<PortInfo> RunPortScan()
+        private void RunPortScanMenu()
         {
-            var portList = Enumerable.Empty<PortInfo>();
-
-            try
+            while (true)
             {
-            Start:
-                Console.Clear();
-                var formattedText = Logger.DisplayHostList(Hosts);
+                _output.Prompt("Port scan: [F]ull (all hosts), [S]ingle host, [Q]uit");
+                var key = _output.ReadKey();
 
-                CommonConsole.Write($"Continue to port scan? [y/n]", ConsoleColor.Yellow);
-                var selection = Console.ReadKey(true);
-
-                if (selection.Key == ConsoleKey.Y)
+                try
                 {
-                    var selectedHost = HostSelect(Hosts);
-
-                    portList = PortScanner.CheckHost(selectedHost.IP);
-
-                    CommonConsole.Write(CommonConsole.spacer, ConsoleColor.Yellow);
-                    CommonConsole.Write($"Return to tool selection? [y/n]", ConsoleColor.Yellow);
-
-                    selection = Console.ReadKey(true);
-
-                    if (selection.Key == ConsoleKey.Y)
+                    switch (key)
                     {
-                        goto Start;
-                    }
-                    else
-                    {
-                        CommonConsole.Write($"Exiting program...", ConsoleColor.Yellow);
-                        Environment.Exit(0);
+                        case ConsoleKey.F:
+                            ScanAllHosts();
+                            break;
+                        case ConsoleKey.S:
+                            ScanSingleHost(HostSelect(Hosts));
+                            break;
+                        case ConsoleKey.Q:
+                        case ConsoleKey.Escape:
+                            return;
+                        default:
+                            InvalidSelection();
+                            continue;
                     }
                 }
-                else if (selection.Key == ConsoleKey.N)
+                catch (Exception ex)
                 {
-                    CommonConsole.Write("Exiting program...", ConsoleColor.Yellow);
-                    Environment.Exit(0);
-                } else
-                {
-                    CommonConsole.Write("Invalid selection...", ConsoleColor.Red);
-                    goto Start;
+                    // A failed scan shouldn't end the session - report it and go back to the menu.
+                    _output.Error("Port scan failed", ex);
                 }
 
-            }
-            catch (Exception e)
-            {
-                CommonConsole.Write("Error loading custom config...", ConsoleColor.Red);
-                throw e;
-            }
+                _output.Prompt("Press any key to return to the menu...");
+                _output.ReadKey();
 
-            return portList;
-
+                _output.Clear();
+                Tables.DisplayHostList(Hosts);
+            }
         }
 
-        private Host HostSelect(IEnumerable<Host> hosts)
+        private void ScanAllHosts()
         {
-            Select:
-            CommonConsole.Write($"Select a host [1 - {hosts.Count()}] ", ConsoleColor.Yellow);
-            var selectedHost = int.Parse(Console.ReadLine()) - 1;
-
-            if (selectedHost > hosts.Count() ||  selectedHost < 0)
+            foreach (var host in Hosts)
             {
-                CommonConsole.Write("Invalid selection, try again..", ConsoleColor.Red);
-                goto Select;
+                var openPorts = PortScanner.CheckHost(host.IP);
+                _output.Info($"Found {openPorts.Count} open ports for host {host.IP}");
+                Result.SetOpenPorts(host, openPorts);
             }
 
-            CommonConsole.Write($"Selected: {hosts.ElementAt(selectedHost).IP}", ConsoleColor.Yellow);
+            _output.Info("Port scan complete");
+            ReportWriter.Save(Result);
 
-            return hosts.ElementAt(selectedHost);
+            foreach (var host in Hosts)
+                ShowOpenPorts(host);
         }
-    }
 
-    public class HostScanResult
-    {
-        public Host Host { get; set; }
-        public IEnumerable<PortInfo> PortInfo { get; set; }
-    }
+        private void ScanSingleHost(Host host)
+        {
+            var openPorts = PortScanner.CheckHost(host.IP);
+            Result.SetOpenPorts(host, openPorts);
+            ReportWriter.Save(Result);
 
-    public class ScanResult
-    {
-        public List<HostScanResult> HostScanResult { get; set; } = new();
+            ShowOpenPorts(host);
+        }
+
+        private void ShowOpenPorts(Host host)
+        {
+            var openPorts = Result.Hosts.First(h => h.Host.IP == host.IP).OpenPorts;
+
+            if (openPorts.Count == 0)
+            {
+                _output.Info($"No open ports found @ {host.IP}");
+                return;
+            }
+
+            _output.Success($"Ports open @ {host.IP}");
+            Tables.DisplayPortList(openPorts);
+            _output.WriteLine();
+        }
+
+        private Host HostSelect(IReadOnlyList<Host> hosts)
+        {
+            while (true)
+            {
+                _output.Prompt($"Select a host [1 - {hosts.Count}] ");
+
+                if (int.TryParse(_output.ReadLine(), out var choice) && choice >= 1 && choice <= hosts.Count)
+                {
+                    var host = hosts[choice - 1];
+                    _output.Info($"Selected: {host.IP}");
+                    return host;
+                }
+
+                _output.Warning("Invalid selection, try again..");
+            }
+        }
     }
 }

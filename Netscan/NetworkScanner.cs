@@ -2,6 +2,7 @@
 using DotNETworkTool.Common.Netscan;
 using DotNETworkTool.Common.NetworkModels;
 using DotNETworkTool.Common.Util;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -11,42 +12,36 @@ namespace DotNETworkTool.Netscan
 {
     public class NetworkScanner
     {
-        private string findingInterfacesMsg = "Searching for network interfaces...",
-                       findingNetworkHostsMsg = "Searching for hosts...",
-                       firstHost = string.Empty,
-                       lastHost = string.Empty;
+        // On Windows each ARP lookup blocks a thread until SendARP answers or times out (a few seconds
+        // for an empty address), so this cap is what bounds the scan time.
+        private const int MaxConcurrentLookups = 128;
 
-        private SubnetsList _subnetList;
+        private readonly IConsoleOutput _output;
+        private readonly ArpScan _arpScan;
+
         private int interfaceCount;
 
         private NetworkInterface[] ifaces;
-        private UnicastIPAddressInformationCollection ipAddresses;
-        private IPAddress ipAddress;
-        private string subnetMask;
-        private string targetIp;
-        private Stopwatch stopWatch;
+        private UnicastIPAddressInformationCollection? ipAddresses;
+        private IPAddress? ipAddress;
+        private string subnetMask = string.Empty;
 
-        private List<Host> ActiveHosts = new List<Host>();
-        private List<AbstractHost> hostList = new List<AbstractHost>();
-        private List<Thread> threadList = new List<Thread>();
-
-        public NetworkScanner()
+        public NetworkScanner(IConsoleOutput output, ArpScan arpScan)
         {
-            _subnetList = new SubnetsList();
+            _output = output;
+            _arpScan = arpScan;
 
             ifaces = NetworkInterface.GetAllNetworkInterfaces()
                 .Where(x => x.GetIPProperties().UnicastAddresses.Any(y => y.Address.GetAddressBytes() is not null))
                 .ToArray();
-            stopWatch = new Stopwatch();
         }
 
         public NetworkInterface[] FindInterfaces()
         {
             interfaceCount = ifaces.Count();
 
-            CommonConsole.Write(findingInterfacesMsg, ConsoleColor.Yellow);
-            CommonConsole.Write($"Found {interfaceCount.ToString()} interfaces...", ConsoleColor.Yellow);
-            CommonConsole.Write(CommonConsole.spacer, ConsoleColor.Yellow);
+            _output.Info($"Found {interfaceCount} network interfaces");
+            _output.WriteLine(CommonConsole.spacer, ConsoleColor.Yellow);
 
             int i = 1;
 
@@ -63,11 +58,7 @@ namespace DotNETworkTool.Netscan
                 if (ipAddress == null) break;
 
                 subnetMask = IPManipulator.ReturnSubnetmask(ipAddress);
-                CommonConsole.Write($"({i}) {iface.Name}: {ipAddress} / {subnetMask} ", ConsoleColor.Green);
-
-                var bytes = ipAddress.GetAddressBytes();
-                var binarySubnetMask = string.Join(".", bytes.Select(b => Convert.ToString(b, 2).PadLeft(8, '0')));
-                int mask = binarySubnetMask.Count(b => b == '1');
+                _output.WriteLine($"({i}) {iface.Name}: {ipAddress} / {subnetMask} ", ConsoleColor.Green);
 
                 i++;
             }
@@ -75,16 +66,21 @@ namespace DotNETworkTool.Netscan
             return ifaces;
         }
 
-        public IEnumerable<Host> StartScan(string userInput)
+        public IReadOnlyList<Host> StartScan(string userInput)
         {
-            stopWatch.Start();
-
-            CommonConsole.Write(findingNetworkHostsMsg, ConsoleColor.Yellow);
-
             subnetMask = ScanInterfaces(userInput);
-            var hosts = ScanNetwork(ipAddress, subnetMask.ToString());
 
-            return ActiveHosts.Select(x => x).Distinct().ToArray();
+            var targets = ToolConfig.CUSTOM_IP_SCAN ? GetCustomTargets() : GetSubnetTargets();
+
+            _output.Info("Searching for hosts...");
+
+            var stopWatch = Stopwatch.StartNew();
+            var hosts = ScanHostsAsync(targets).GetAwaiter().GetResult();
+            stopWatch.Stop();
+
+            _output.Info($"Found {hosts.Count} hosts, scan completed in {FormatElapsed(stopWatch.Elapsed)}");
+
+            return hosts;
         }
 
         public string ScanInterfaces(string userInput)
@@ -105,171 +101,106 @@ namespace DotNETworkTool.Netscan
                             .Select(i => i.Address)
                             .First();
 
-                CommonConsole.Write($"Selected: {iface.Name} on {ipAddress}/{ipv4Mask} ", ConsoleColor.Green);
+                _output.Info($"Selected {iface.Name} on {ipAddress}/{ipv4Mask}");
 
                 return ipv4Mask.ToString();
             }
-            catch (Exception e)
+            catch (InvalidOperationException ex)
             {
-                return e.Message;
+                // .First() found no IPv4 address/mask on this interface.
+                throw new InvalidOperationException($"Interface '{iface.Name}' has no usable IPv4 address or subnet mask.", ex);
             }
         }
 
-        public IEnumerable<Host> ScanNetwork(IPAddress ipAddress, string subnetMask)
+        /// <summary>
+        /// Looks up every target concurrently (bounded by MaxConcurrentLookups) and returns the hosts that
+        /// answered ARP, sorted by address. All state is local to the call, so repeat scans start clean.
+        /// </summary>
+        private async Task<IReadOnlyList<Host>> ScanHostsAsync(IReadOnlyList<IPAddress> targets)
         {
-            if (ToolConfig.CUSTOM_IP_SCAN)
+            EnsureThreadPoolCapacity(MaxConcurrentLookups);
+
+            var found = new ConcurrentBag<Host>();
+            var options = new ParallelOptions { MaxDegreeOfParallelism = MaxConcurrentLookups };
+
+            await Parallel.ForEachAsync(targets, options, async (target, ct) =>
             {
-                ExecuteCustomScan();
-            }
-            else
-            {
-                ExecuteFullScan();
-            }
+                _output.Debug($"Trying host {target}");
 
-            stopWatch.Stop();
+                var host = await _arpScan.ScanAsync(target);
+                if (host.MAC is null)
+                    return;
 
-            var elapsedTime = FormatStopwatch();
+                host.HostName = await QueryDnsAsync(target, ct);
+                _output.Success($"Found host {host.IP} ({host.MAC}, {host.Vendor}, {host.HostName})");
+                found.Add(host);
+            });
 
-            CommonConsole.Write($"{CommonConsole.spacer}", ConsoleColor.Yellow);
-            CommonConsole.Write($"Found {ActiveHosts.Count()} hosts...", ConsoleColor.Green);
-            CommonConsole.Write($"Scan completed in: {elapsedTime}", ConsoleColor.Green);
-
-            return ActiveHosts;
-
+            return found
+                .OrderBy(h => h.IP.ParseIp())
+                .ToList();
         }
 
-        private IPHostEntry QueryDNS(Host host)
+        private List<IPAddress> GetSubnetTargets()
+        {
+            var subnet = SubnetsList.ReturnSubnetInfo(subnetMask);
+            var segment = new IPSegment(ipAddress!.ToString(), subnet.SubnetMask);
+
+            _output.Info($"Scanning {subnet.NumberOfHosts} addresses in {segment.NetworkAddress.ToIpString()}/{subnet.NetworkBits}");
+
+            return segment.Hosts()
+                .Select(h => IPAddress.Parse(h.ToIpString()))
+                .ToList();
+        }
+
+        private List<IPAddress> GetCustomTargets()
+        {
+            var targets = new List<IPAddress>();
+
+            foreach (var entry in ToolConfig.CUSTOM_IP_ADDRESSES.Where(e => !string.IsNullOrWhiteSpace(e)))
+            {
+                if (IPAddress.TryParse(entry.Trim(), out var address) && address.AddressFamily == AddressFamily.InterNetwork)
+                    targets.Add(address);
+                else
+                    _output.Warning($"Skipping invalid entry in CUSTOM_IP_ADDRESSES: '{entry}'");
+            }
+
+            _output.Info($"Scanning {targets.Count} addresses from CUSTOM_IP_ADDRESSES");
+
+            return targets.Distinct().ToList();
+        }
+
+        private async Task<string> QueryDnsAsync(IPAddress address, CancellationToken ct)
         {
             try
             {
-                return Dns.GetHostEntry(host.IP);
+                var entry = await Dns.GetHostEntryAsync(address.ToString(), ct);
+                return string.IsNullOrEmpty(entry.HostName) ? "Unknown" : entry.HostName;
             }
-            catch (Exception)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                return new IPHostEntry();
-            }
-
-        }
-
-        private void ExecuteFullScan()
-        {
-            var subnet = _subnetList.ReturnSubnetInfo(subnetMask);
-            var segment = new IPSegment(ipAddress.ToString(), subnet.SubnetMask);
-
-            firstHost = segment.Hosts().First().ToIpString();
-            lastHost = segment.Hosts().Last().ToIpString();
-            targetIp = firstHost;
-
-            for (int i = 0; i < subnet.NumberOfHosts; i++)
-            {
-                hostList.Add(new AbstractHost { IP = targetIp });
-                targetIp = IncrementIpAddress(targetIp.ToString());
-            }
-
-            ThreadedPingRequest(subnet.NumberOfHosts);
-
-
-        }
-
-        private void ExecuteCustomScan()
-        {
-            foreach (var ip in ToolConfig.CUSTOM_IP_ADDRESSES)
-            {
-                hostList.Add(new AbstractHost { IP = ip });
-            }
-
-            ThreadedPingRequest(ToolConfig.CUSTOM_IP_ADDRESSES.Count());
-        }
-
-        private void ThreadedPingRequest(int loopCount)
-        {
-            for (int i = 0; i < loopCount; i++)
-            {
-                if (targetIp != lastHost)
-                {
-                    threadList.Add(new Thread(() => PingRequest()));
-                    threadList[i].Start();
-                    Thread.Sleep(50);
-                }
-                else
-                {
-                    continue;
-                }
-            }
-
-            threadList.WaitAll();
-            threadList.Clear();
-        }
-
-        public void PingRequest()
-        {
-
-            if (hostList.Any(x => x.PingAttempted is false))
-            {
-                var targetHost = hostList.Select(x => x).Where(x => x.PingAttempted is false).First();
-                targetIp = targetHost.IP.ToString();
-                hostList.Remove(targetHost);
-                CommonConsole.Write($"Trying host: {targetIp}", ConsoleColor.Yellow);
-
-                var result = PingHost(IPAddress.Parse(targetIp));
+                // Most hosts on a LAN have no reverse DNS entry - expected, so Debug only.
+                _output.Debug($"No DNS name for {address}: {ex.Message}");
+                return "Unknown";
             }
         }
 
-        public string IncrementIpAddress(string ipAddress)
+        /// <summary>
+        /// The thread pool only adds threads slowly past its minimum. Because the Windows ARP lookup blocks,
+        /// raise the minimum so all MaxConcurrentLookups workers can run straight away.
+        /// </summary>
+        private static void EnsureThreadPoolCapacity(int workers)
         {
-            var ipSplit = Convert.ToString(ipAddress).Split(".");
-
-            // Increment the last octet
-            ipSplit[ipSplit.Count() - 1] = (int.Parse(ipSplit[ipSplit.Count() - 1]) + 1).ToString();
-
-            for (int i = 3; i > 0; i--)
-            {
-                // check if any octet is 256 (if so - increment previous octet and reset current octet to 0, but only for the fourth, third and second octets)
-                if (ipSplit[i] == "256")
-                {
-                    if (i > 1)
-                    {
-                        ipSplit[i - 1] = (int.Parse(ipSplit[i - 1]) + 1).ToString();
-                        ipSplit[i] = "0";
-                    }
-                }
-            }
-
-            return string.Join(".", ipSplit);
+            ThreadPool.GetMinThreads(out var minWorkers, out var minIo);
+            if (minWorkers < workers)
+                ThreadPool.SetMinThreads(workers, minIo);
         }
 
-        public bool PingHost(IPAddress targetIp)
+        private static string FormatElapsed(TimeSpan ts)
         {
-            Host host;
-
-            host = ArpScan.Scan(targetIp.ToString());
-
-            if (host.MAC is not null)
-            {
-                CommonConsole.Write($"Found host: {host.IP}", ConsoleColor.Green);
-                host.HostName = QueryDNS(host).HostName ?? "Unknown";
-                ActiveHosts.Add(host);
-                return true;
-            }
-
-            return false;
-        }
-
-        private string FormatStopwatch()
-        {
-            TimeSpan ts = stopWatch.Elapsed;
-
-            string elapsedTime = string.Format("{0:00}:{1:00}:{2:00}.{3:00}",
+            return string.Format("{0:00}:{1:00}:{2:00}.{3:00}",
                 ts.Hours, ts.Minutes, ts.Seconds,
                 ts.Milliseconds / 10);
-
-            return elapsedTime;
         }
-    }
-
-    public class LoggingEvent
-    {
-        public string Text { get; set; }
-        public ConsoleColor Color { get; set; }
     }
 }
